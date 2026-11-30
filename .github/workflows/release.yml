@@ -72,6 +72,7 @@ jobs:
           path: |
             /tmp/fpm.stdout
             /tmp/fpm.stderr
+            /tmp/php-fpm.log
           if-no-files-found: ignore
 
   release:
