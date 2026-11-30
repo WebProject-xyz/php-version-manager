@@ -37,10 +37,12 @@ fcgi_call() {
     # mid-call due to a non-zero cgi-fcgi exit, so the temp dir is always removed.
     trap 'rm -rf "$script_dir"' RETURN
     echo "<?php $php_body" > "$script_dir/run.php"
-    SCRIPT_FILENAME="$script_dir/run.php" \
-    SCRIPT_NAME=/run.php \
-    REQUEST_METHOD=GET \
-    QUERY_STRING="" \
+    env -i \
+        PATH="$PATH" \
+        SCRIPT_FILENAME="$script_dir/run.php" \
+        SCRIPT_NAME=/run.php \
+        REQUEST_METHOD=GET \
+        QUERY_STRING="" \
         cgi-fcgi -bind -connect "$connect"
 }
 
