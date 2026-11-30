@@ -2,6 +2,7 @@ mod cli;
 mod commands;
 mod constants;
 mod fs;
+mod interaction;
 mod interactive;
 mod network;
 mod prompt;
