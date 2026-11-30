@@ -1,4 +1,5 @@
-use crate::{fs, network};
+use crate::network;
+use crate::versions::{self, LocalVersionStore};
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
@@ -15,8 +16,7 @@ impl LsRemote {
         let mut versions_info = network::get_available_versions().await?;
 
         if let Some(prefix) = &self.version_prefix {
-            let prefix_dot = format!("{}.", prefix);
-            versions_info.retain(|(v, _)| v == prefix || v.starts_with(&prefix_dot));
+            versions_info.retain(|(v, _)| versions::matches_prefix(v, prefix));
         }
 
         if versions_info.is_empty() {
@@ -24,7 +24,9 @@ impl LsRemote {
             return Ok(());
         }
 
-        let installed = fs::list_installed_versions().unwrap_or_default();
+        let installed = LocalVersionStore::from_env()
+            .and_then(|s| s.list_all())
+            .unwrap_or_default();
 
         // Ascending order: the newest versions print last, right above the prompt.
         for (v, pkgs) in &versions_info {

@@ -1,4 +1,5 @@
 use crate::constants::{MULTISHELL_PATH_VAR, PHP_VERSION_FILE};
+use crate::versions::{LocalVersionStore, VersionItem};
 use crate::{fs, prompt, shell, update};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -28,8 +29,9 @@ impl Use {
             return switch_to_system(self.silent);
         }
 
+        let store = LocalVersionStore::from_env()?;
         let version = match self.version {
-            Some(ref v) => match fs::try_resolve_local_version(v)? {
+            Some(ref v) => match store.try_resolve_cli(v)? {
                 Some(resolved) => resolved,
                 None => {
                     if self.silent {
@@ -73,7 +75,7 @@ impl Use {
                         return switch_to_system(self.silent);
                     }
                     if !trimmed.is_empty() {
-                        match fs::try_resolve_local_version(&trimmed)? {
+                        match store.try_resolve_cli(&trimmed)? {
                             Some(resolved) => {
                                 resolved_version = Some(resolved);
                             }
@@ -119,7 +121,14 @@ impl Use {
                 if let Some(resolved) = resolved_version {
                     resolved
                 } else {
-                    match pick_installed_version("Select a locally installed PHP version to use")? {
+                    if !std::io::stdin().is_terminal() {
+                        anyhow::bail!("No version given. Usage: pvm use <version>");
+                    }
+                    let items = store.aliased_cli_items()?;
+                    match pick_version_from_items(
+                        "Select a locally installed PHP version to use",
+                        &items,
+                    )? {
                         Some(v) => return activate(v, ActivateOpts::picker(self.yes)).await,
                         None => return Ok(()),
                     }
@@ -140,13 +149,11 @@ impl Use {
 }
 
 /// Show the installed-version picker. Ok(None) means empty list or cancel
-/// (both already reported to the user).
-pub(crate) fn pick_installed_version(prompt_text: &str) -> Result<Option<String>> {
-    if !std::io::stdin().is_terminal() {
-        anyhow::bail!("No version given. Usage: pvm use <version>");
-    }
-
-    let items = fs::get_aliased_versions()?;
+/// (both already reported to the user). Callers must check `IsTerminal` first.
+pub(crate) fn pick_version_from_items(
+    prompt_text: &str,
+    items: &[VersionItem],
+) -> Result<Option<String>> {
     if items.is_empty() {
         eprintln!("{} No PHP versions are currently installed.", "💡".yellow());
         return Ok(None);
@@ -232,6 +239,8 @@ impl ActivateOpts {
 /// Shared activation tail used by 'pvm use' and the interactive 'pvm ls':
 /// patch-update offer, .php-version handling and the env-file write.
 pub(crate) async fn activate(mut version: String, opts: ActivateOpts) -> Result<()> {
+    let store = LocalVersionStore::from_env()?;
+
     // Patch-update offers are an interactive-only feature: scripts must not
     // trigger surprise downloads, so the check is skipped without a terminal.
     if std::io::stdin().is_terminal()
@@ -247,7 +256,7 @@ pub(crate) async fn activate(mut version: String, opts: ActivateOpts) -> Result<
         if prompt::confirm(&question, true, opts.assume_yes)? {
             // Carry over the packages of the version being replaced so the
             // upgrade does not re-ask what is already known.
-            let installed_pkgs = fs::get_installed_packages(&version);
+            let installed_pkgs = store.installed_packages(&version);
             if crate::commands::install::execute_install_with(
                 &newer_version,
                 false,
@@ -262,7 +271,7 @@ pub(crate) async fn activate(mut version: String, opts: ActivateOpts) -> Result<
         }
     }
 
-    if !fs::is_version_installed(&version)? {
+    if !store.has_cli(&version) {
         anyhow::bail!(
             "PHP {} is not installed. Run 'pvm install {}' first.",
             version,
@@ -293,7 +302,7 @@ pub(crate) async fn activate(mut version: String, opts: ActivateOpts) -> Result<
         }
     }
 
-    let bin_dir = fs::get_version_bin_dir(&version)?;
+    let bin_dir = store.bin_dir(&version);
     let s = shell::detect_shell();
 
     // These evaluate in the user's shell hook via wrapper

@@ -805,3 +805,237 @@ fn test_use_php_version_file() {
     let env_content = std::fs::read_to_string(env_file).unwrap();
     assert!(env_content.contains("8.3.1"));
 }
+
+#[test]
+fn test_ls_sorts_minor_lines_by_semver() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.10.1", &["cli", "fpm"]);
+    seed_installed_version(temp_dir.path(), "8.2.14", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env_remove("PVM_MULTISHELL_PATH");
+    cmd.arg("ls");
+
+    let output = cmd.assert().success().get_output().stdout.clone();
+    let stdout = String::from_utf8(output).unwrap();
+
+    let pos_8_2 = stdout.find("8.2 (8.2.14)").expect("missing 8.2 alias");
+    let pos_8_9 = stdout.find("8.9 (8.9.5)").expect("missing 8.9 alias");
+    let pos_8_10 = stdout.find("8.10 (8.10.1)").expect("missing 8.10 alias");
+    assert!(
+        pos_8_2 < pos_8_9 && pos_8_9 < pos_8_10,
+        "expected semver minor order 8.2 < 8.9 < 8.10, got:\n{}",
+        stdout
+    );
+}
+
+#[test]
+fn test_use_ignores_fpm_and_micro_only_versions() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.6", &["fpm"]);
+    seed_installed_version(temp_dir.path(), "8.10.0", &["micro"]);
+
+    // Minor prefix "8.9" resolves to 8.9.5 (cli), not fpm-only 8.9.6
+    let env_file = temp_dir.path().join("env_minor");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env("PVM_UPDATE_MODE", "disabled");
+    cmd.env("PVM_ENV_UPDATE_PATH", &env_file);
+    cmd.env("SHELL", "/bin/bash");
+    cmd.current_dir(temp_dir.path());
+    cmd.arg("use").arg("8.9");
+    cmd.assert().success();
+    let content = std::fs::read_to_string(&env_file).unwrap();
+    assert!(content.contains("versions/8.9.5/bin"), "{}", content);
+
+    // "latest" resolves to 8.9.5 (cli), ignoring micro-only 8.10.0 and fpm-only 8.9.6
+    let env_latest = temp_dir.path().join("env_latest");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env("PVM_UPDATE_MODE", "disabled");
+    cmd.env("PVM_ENV_UPDATE_PATH", &env_latest);
+    cmd.env("SHELL", "/bin/bash");
+    cmd.current_dir(temp_dir.path());
+    cmd.arg("use").arg("latest");
+    cmd.assert().success();
+    let content = std::fs::read_to_string(&env_latest).unwrap();
+    assert!(content.contains("versions/8.9.5/bin"), "{}", content);
+
+    // Exact fpm-only version is not treated as CLI-installed (non-TTY fails without --yes)
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env("PVM_UPDATE_MODE", "disabled");
+    cmd.current_dir(temp_dir.path());
+    cmd.arg("use").arg("8.9.6");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("or pass --yes"));
+
+    // Silent mode skips micro-only minor line without writing env file
+    let env_silent = temp_dir.path().join("env_silent");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env("PVM_UPDATE_MODE", "disabled");
+    cmd.env("PVM_ENV_UPDATE_PATH", &env_silent);
+    cmd.current_dir(temp_dir.path());
+    cmd.arg("use").arg("--silent").arg("8.10");
+    cmd.assert().success();
+    assert!(!env_silent.exists());
+}
+
+#[test]
+fn test_default_ignores_fpm_only_and_rejects_exact_fpm_only() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.6", &["fpm"]);
+    seed_installed_version(temp_dir.path(), "8.10.0", &["micro"]);
+
+    // Minor prefix "8.9" resolves to 8.9.5
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("default").arg("8.9");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Default version set to 8.9.5"));
+
+    // "latest" resolves to 8.9.5
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("default").arg("latest");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("Default version set to 8.9.5"));
+
+    // Exact fpm-only version is rejected
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("default").arg("8.9.6");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("has no cli package"));
+
+    // Micro-only minor line is rejected
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("default").arg("8.10");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("has no cli package"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_exec_ignores_fpm_only_and_rejects_exact_fpm_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.6", &["fpm"]);
+    seed_installed_version(temp_dir.path(), "8.10.0", &["micro"]);
+
+    let php_path = temp_dir.path().join("versions/8.9.5/bin/php");
+    std::fs::write(&php_path, "#!/bin/sh\necho FAKE-PHP-8.9.5\n").unwrap();
+    std::fs::set_permissions(&php_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Minor prefix resolves to 8.9.5
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("exec").arg("8.9").arg("php");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("FAKE-PHP-8.9.5"));
+
+    // "latest" resolves to 8.9.5
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("exec").arg("latest").arg("php");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("FAKE-PHP-8.9.5"));
+
+    // Exact fpm-only fails
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("exec").arg("8.9.6").arg("php");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("has no cli package"));
+}
+
+#[test]
+fn test_which_ignores_fpm_and_micro_only_siblings() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.6", &["fpm"]);
+    seed_installed_version(temp_dir.path(), "8.10.0", &["micro"]);
+
+    let expected = temp_dir
+        .path()
+        .join("versions/8.9.5/bin/php")
+        .to_string_lossy()
+        .into_owned();
+
+    // Minor prefix skips fpm-only 8.9.6
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env_remove("PVM_MULTISHELL_PATH");
+    cmd.arg("which").arg("8.9");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains(&expected));
+
+    // "latest" skips micro-only 8.10.0 and fpm-only 8.9.6
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env_remove("PVM_MULTISHELL_PATH");
+    cmd.arg("which").arg("latest");
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains(&expected));
+
+    // Micro-only minor line fails with clear error
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env_remove("PVM_MULTISHELL_PATH");
+    cmd.arg("which").arg("8.10");
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains("has no cli package"));
+}
+
+#[test]
+fn test_prune_orders_minor_lines_by_semver() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.9.1", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.9.5", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.10.0", &["cli"]);
+    seed_installed_version(temp_dir.path(), "8.10.2", &["cli"]);
+
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.env_remove("PVM_MULTISHELL_PATH");
+    cmd.arg("prune").arg("-y");
+
+    let output = cmd.assert().success().get_output().stdout.clone();
+    let stdout = String::from_utf8(output).unwrap();
+
+    let pos_8_9 = stdout
+        .find("8.9.1 (superseded by 8.9.5)")
+        .expect("missing 8.9.1");
+    let pos_8_10 = stdout
+        .find("8.10.0 (superseded by 8.10.2)")
+        .expect("missing 8.10.0");
+    assert!(
+        pos_8_9 < pos_8_10,
+        "expected semver minor order 8.9 before 8.10, got:\n{}",
+        stdout
+    );
+
+    assert!(!temp_dir.path().join("versions/8.9.1").exists());
+    assert!(temp_dir.path().join("versions/8.9.5").exists());
+    assert!(!temp_dir.path().join("versions/8.10.0").exists());
+    assert!(temp_dir.path().join("versions/8.10.2").exists());
+}

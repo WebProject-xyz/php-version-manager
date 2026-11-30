@@ -1,8 +1,8 @@
 use crate::fs;
+use crate::versions::LocalVersionStore;
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
-use std::collections::BTreeMap;
 use std::io::IsTerminal;
 
 /// Remove superseded patch versions
@@ -15,26 +15,21 @@ pub struct Prune {
 
 impl Prune {
     pub async fn call(self) -> Result<()> {
-        let installed = fs::list_installed_versions()?;
+        let store = LocalVersionStore::from_env()?;
         let current = fs::get_current_version();
-
-        // Keeper per major.minor line: the newest patch. The installed list
-        // is semver-sorted ascending, so the last insert per minor wins.
-        let mut keepers: BTreeMap<String, String> = BTreeMap::new();
-        for version in &installed {
-            if let Some(minor) = fs::minor_of(version) {
-                keepers.insert(minor, version.clone());
-            }
-        }
 
         // Candidates: every installed patch that is not its minor's keeper,
         // except the currently active version.
-        let candidates: Vec<(String, String)> = installed
-            .iter()
-            .filter_map(|version| {
-                let keeper = keepers.get(&fs::minor_of(version)?)?;
-                (version != keeper && *version != current)
-                    .then(|| (version.clone(), keeper.clone()))
+        let candidates: Vec<(String, String)> = store
+            .minor_lines()?
+            .into_iter()
+            .flat_map(|line| {
+                let keeper = line.latest().to_string();
+                line.superseded()
+                    .iter()
+                    .filter(|version| **version != current)
+                    .map(|version| (version.clone(), keeper.clone()))
+                    .collect::<Vec<_>>()
             })
             .collect();
 
@@ -63,7 +58,7 @@ impl Prune {
             return Ok(());
         }
 
-        let versions_dir = fs::get_versions_dir()?;
+        let versions_dir = store.versions_dir();
         for (version, _) in &candidates {
             let dest = versions_dir.join(version);
             std::fs::remove_dir_all(&dest)

@@ -33,8 +33,9 @@ impl Env {
         // shell starts on it instead of the system PHP. Must precede wrapper_fn:
         // its PATH is a snapshot taken before the wrapper adds $PVM_DIR/bin.
         if let Some(version) = crate::fs::get_default_version()? {
-            if crate::fs::is_version_installed(&version)? {
-                let bin_dir = crate::fs::get_version_bin_dir(&version)?;
+            let store = crate::versions::LocalVersionStore::from_env()?;
+            if store.has_cli(&version) {
+                let bin_dir = store.bin_dir(&version);
                 println!(
                     "{}",
                     s.set_env_var(MULTISHELL_PATH_VAR, &bin_dir.to_string_lossy())

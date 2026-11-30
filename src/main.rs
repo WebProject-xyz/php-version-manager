@@ -7,6 +7,7 @@ mod network;
 mod prompt;
 mod shell;
 mod update;
+mod versions;
 
 use anyhow::Result;
 use clap::Parser;

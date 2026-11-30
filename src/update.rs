@@ -49,7 +49,9 @@ pub async fn check_for_updates(target_version: &str) -> Result<Option<String>> {
     }
 
     // Parse out the minor version (e.g., "8.4.1" -> "8.4")
-    let Some(minor_prefix) = fs::minor_of(target_version) else {
+    let Some(minor_prefix) =
+        crate::versions::MinorVersion::parse(target_version).map(|m| m.to_string())
+    else {
         return Ok(None);
     };
 

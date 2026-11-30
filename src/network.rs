@@ -256,35 +256,14 @@ fn resolve_version_from_list(
     versions: &[(String, Vec<String>)],
     requested: &str,
 ) -> Result<String> {
+    if let Some(resolved) =
+        crate::versions::resolve_version(versions.iter().map(|(v, _)| v.as_str()), requested)
+    {
+        return Ok(resolved.to_string());
+    }
+
     if requested == "latest" {
-        if let Some((latest, _)) = versions.last() {
-            return Ok(latest.clone());
-        } else {
-            anyhow::bail!("No versions available from remote");
-        }
-    }
-
-    // Exact match
-    if versions.iter().any(|(v, _)| v == requested) {
-        return Ok(requested.to_string());
-    }
-
-    // Look for latest patch (e.g., requested "8.3", look for "8.3.*")
-    let prefix = format!("{}.", requested);
-    let matching: Vec<&String> = versions
-        .iter()
-        .filter_map(|(v, _)| {
-            if v.starts_with(&prefix) {
-                Some(v)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // The list is already sorted ascending, so the last match is the newest
-    if let Some(latest) = matching.last() {
-        return Ok((*latest).clone());
+        anyhow::bail!("No versions available from remote");
     }
 
     anyhow::bail!(

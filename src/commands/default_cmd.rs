@@ -1,4 +1,5 @@
 use crate::fs;
+use crate::versions::LocalVersionStore;
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
@@ -23,7 +24,7 @@ impl DefaultCmd {
                 );
                 return Ok(());
             }
-            Some(ref v) => fs::resolve_local_version(v)?,
+            Some(ref v) => LocalVersionStore::from_env()?.resolve_cli(v)?,
             None => {
                 if !std::io::stdin().is_terminal() {
                     match fs::get_default_version()? {
@@ -33,7 +34,7 @@ impl DefaultCmd {
                     return Ok(());
                 }
 
-                let items = fs::get_aliased_versions()?;
+                let items = LocalVersionStore::from_env()?.aliased_cli_items()?;
                 if items.is_empty() {
                     eprintln!("{} No PHP versions are currently installed.", "💡".yellow());
                     return Ok(());

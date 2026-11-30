@@ -1,4 +1,4 @@
-use crate::fs;
+use crate::versions::LocalVersionStore;
 use anyhow::{Context, Result};
 use clap::Parser;
 
@@ -15,8 +15,9 @@ pub struct Exec {
 
 impl Exec {
     pub async fn call(self) -> Result<()> {
-        let version = fs::resolve_local_version(&self.version)?;
-        let bin_dir = fs::get_version_bin_dir(&version)?;
+        let store = LocalVersionStore::from_env()?;
+        let version = store.resolve_cli(&self.version)?;
+        let bin_dir = store.bin_dir(&version);
 
         // Prepend the version's bin dir so its binaries shadow any other PHP
         // already on PATH, for this single child process only.
