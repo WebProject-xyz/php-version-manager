@@ -1,3 +1,9 @@
+## [2.0.3](https://github.com/WebProject-xyz/php-version-manager/compare/v2.0.2...v2.0.3) (2026-11-30)
+
+### Bug Fixes
+
+* **e2e:** isolate cgi-fcgi environment and surface FastCGI errors ([#63](https://github.com/WebProject-xyz/php-version-manager/issues/63)) ([817c84e](https://github.com/WebProject-xyz/php-version-manager/commit/817c84ead1c5ced1f6284b3fb0abc8a18631d7f2))
+
 ## [2.0.2](https://github.com/WebProject-xyz/php-version-manager/compare/v2.0.1...v2.0.2) (2026-11-17)
 
 ### Bug Fixes
