@@ -1,7 +1,7 @@
 use crate::constants::{MULTISHELL_PATH_VAR, PVM_DIR_VAR};
 use anyhow::{Context, Result};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VersionItem {
@@ -10,21 +10,27 @@ pub struct VersionItem {
     pub packages: Vec<String>,
 }
 
-pub fn get_installed_packages(version: &str) -> Vec<String> {
+pub fn get_installed_packages_in(versions_dir: &Path, version: &str) -> Vec<String> {
     let mut pkgs = Vec::new();
-    if let Ok(bin_dir) = get_version_bin_dir(version) {
-        // No .exe variants: Windows is unsupported (get_target_triple bails).
-        if bin_dir.join("php").exists() {
-            pkgs.push("cli".to_string());
-        }
-        if bin_dir.join("php-fpm").exists() {
-            pkgs.push("fpm".to_string());
-        }
-        if bin_dir.join("micro.sfx").exists() {
-            pkgs.push("micro".to_string());
-        }
+    let bin_dir = versions_dir.join(version).join("bin");
+    // No .exe variants: Windows is unsupported (get_target_triple bails).
+    if bin_dir.join("php").exists() {
+        pkgs.push("cli".to_string());
+    }
+    if bin_dir.join("php-fpm").exists() {
+        pkgs.push("fpm".to_string());
+    }
+    if bin_dir.join("micro.sfx").exists() {
+        pkgs.push("micro".to_string());
     }
     pkgs
+}
+
+pub fn get_installed_packages(version: &str) -> Vec<String> {
+    match get_versions_dir() {
+        Ok(versions_dir) => get_installed_packages_in(&versions_dir, version),
+        Err(_) => Vec::new(),
+    }
 }
 
 pub fn get_pvm_dir() -> Result<PathBuf> {
