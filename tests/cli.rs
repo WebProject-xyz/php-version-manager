@@ -382,7 +382,8 @@ fn test_self_update_help() {
     cmd.arg("self-update").arg("--help");
     cmd.assert()
         .success()
-        .stdout(predicate::str::contains("--apply"));
+        .stdout(predicate::str::contains("--apply"))
+        .stdout(predicate::str::contains("--yes"));
 }
 
 #[test]
@@ -804,4 +805,33 @@ fn test_use_php_version_file() {
     assert!(env_file.exists());
     let env_content = std::fs::read_to_string(env_file).unwrap();
     assert!(env_content.contains("8.3.1"));
+}
+
+#[test]
+fn test_bare_pvm_non_tty_fails_with_hint() {
+    let temp_dir = tempfile::tempdir().unwrap();
+
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Interactive menu requires a terminal",
+        ))
+        .stderr(predicate::str::contains("pvm --help"));
+}
+
+#[test]
+fn test_uninstall_no_version_non_tty_fails_with_hint() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    seed_installed_version(temp_dir.path(), "8.3.1", &["cli"]);
+
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("pvm");
+    cmd.env("PVM_DIR", temp_dir.path());
+    cmd.arg("uninstall");
+    cmd.assert().failure().stderr(predicate::str::contains(
+        "No version given. Usage: pvm uninstall <version>",
+    ));
+
+    assert!(temp_dir.path().join("versions/8.3.1").exists());
 }
