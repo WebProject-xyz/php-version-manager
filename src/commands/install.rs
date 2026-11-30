@@ -1,4 +1,5 @@
 use crate::constants::MULTISHELL_PATH_VAR;
+use crate::versions::{self, LocalVersionStore};
 use crate::{fs, network};
 use anyhow::Result;
 use clap::Parser;
@@ -31,8 +32,9 @@ pub async fn execute_install_with(
     packages: &[String],
     assume_yes: bool,
 ) -> Result<Option<String>> {
-    let versions_dir = fs::get_versions_dir()?;
-    std::fs::create_dir_all(&versions_dir)?;
+    let store = LocalVersionStore::from_env()?;
+    let versions_dir = store.versions_dir();
+    std::fs::create_dir_all(versions_dir)?;
 
     println!(
         "{} Resolving latest patch for PHP {}...",
@@ -52,7 +54,7 @@ pub async fn execute_install_with(
         anyhow::bail!("No packages found for PHP {}", resolved_version);
     }
 
-    let already_installed = fs::get_installed_packages(&resolved_version);
+    let already_installed = store.installed_packages(&resolved_version);
     if !already_installed.is_empty() {
         println!(
             "{} PHP {} is already installed [{}]",
@@ -143,14 +145,14 @@ pub async fn execute_install_with(
         )?;
 
     if use_now {
-        let v = crate::fs::resolve_local_version(&resolved_version)?;
-        let bin_dir = crate::fs::get_version_bin_dir(&v)?;
+        let v = store.resolve_cli(&resolved_version)?;
+        let bin_dir = store.bin_dir(&v);
         let s = crate::shell::detect_shell();
         let export_str1 = s.set_env_var(MULTISHELL_PATH_VAR, &bin_dir.to_string_lossy());
-        let export_str2 = s.path(&bin_dir, &crate::fs::path_without_versions()?);
+        let export_str2 = s.path(&bin_dir, &fs::path_without_versions()?);
 
-        let env_file = crate::fs::get_env_update_path()?;
-        crate::fs::write_env_file_locked(&env_file, &format!("{}\n{}", export_str1, export_str2))?;
+        let env_file = fs::get_env_update_path()?;
+        fs::write_env_file_locked(&env_file, &format!("{}\n{}", export_str1, export_str2))?;
 
         // Note: process-global env is intentionally NOT mutated here. std::env::set_var
         // is unsound in a multi-threaded tokio runtime, and the wrapper sources env_file
@@ -257,36 +259,32 @@ async fn pick_and_install(packages: &[String], assume_yes: bool) -> Result<()> {
         return Ok(());
     }
 
-    let installed = fs::list_installed_versions().unwrap_or_default();
+    let installed = LocalVersionStore::from_env()
+        .and_then(|s| s.list_all())
+        .unwrap_or_default();
 
     let mut display_items = Vec::new();
     let mut target_versions = Vec::new(); // Parallel array tying display index to actual version string
 
     // Build "Quick Select" aliases
-    let mut minors = std::collections::BTreeMap::new();
-    let mut highest_overall = None;
-
-    for (v, _) in &versions_info {
-        highest_overall = Some(v.clone());
-        if let Some(minor) = fs::minor_of(v) {
-            minors.insert(minor, v.clone()); // BTreeMap iterates ascending, keeps latest
-        }
-    }
-
-    if let Some(highest) = highest_overall {
+    if let Some((highest, _)) = versions_info.last() {
         display_items.push(format!("latest ({})", highest).bold().to_string());
-        target_versions.push(highest);
+        target_versions.push(highest.clone());
     }
 
     // Add them in reverse order (newest minor first) for the quick select
-    for (minor, highest_patch) in minors.iter().rev() {
+    for line in versions::group_by_minor(versions_info.iter().map(|(v, _)| v.as_str()))
+        .into_iter()
+        .rev()
+    {
+        let highest_patch = line.latest().to_string();
         display_items.push(
-            format!("{} ({})", minor, highest_patch)
+            format!("{} ({})", line.minor, highest_patch)
                 .bold()
                 .cyan()
                 .to_string(),
         );
-        target_versions.push(highest_patch.clone());
+        target_versions.push(highest_patch);
     }
 
     display_items.push("---".dimmed().to_string());

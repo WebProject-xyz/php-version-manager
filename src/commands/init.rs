@@ -1,5 +1,6 @@
 use crate::constants::PHP_VERSION_FILE;
-use crate::{fs, network, prompt};
+use crate::versions::{self, LocalVersionStore, MinorVersion};
+use crate::{network, prompt};
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
@@ -38,14 +39,14 @@ impl Init {
 
         // Distinct major.minor lines: locally installed first (newest first,
         // marked), then the remote-only ones (newest first).
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<MinorVersion> = HashSet::new();
         let mut options = Vec::new(); // what gets written to .php-version
         let mut displays = Vec::new(); // what the picker shows
 
-        for v in fs::list_installed_versions()?.iter().rev() {
-            if let Some(mm) = fs::minor_of(v)
-                && seen.insert(mm.clone())
-            {
+        let store = LocalVersionStore::from_env()?;
+        for line in store.minor_lines()?.into_iter().rev() {
+            if seen.insert(line.minor) {
+                let mm = line.minor.to_string();
                 displays.push(format!("{} {}", mm, "(installed)".green()));
                 options.push(mm);
             }
@@ -54,11 +55,12 @@ impl Init {
         println!("{} Fetching remotely available PHP versions...", "↻".blue());
         match network::get_available_versions().await {
             Ok(remote) => {
-                for (v, _) in remote.iter().rev() {
-                    // Start from newest
-                    if let Some(mm) = fs::minor_of(v)
-                        && seen.insert(mm.clone())
-                    {
+                for line in versions::group_by_minor(remote.iter().map(|(v, _)| v.as_str()))
+                    .into_iter()
+                    .rev()
+                {
+                    if seen.insert(line.minor) {
+                        let mm = line.minor.to_string();
                         displays.push(mm.clone());
                         options.push(mm);
                     }

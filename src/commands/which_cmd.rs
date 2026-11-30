@@ -1,4 +1,5 @@
 use crate::fs;
+use crate::versions::LocalVersionStore;
 use anyhow::Result;
 use clap::Parser;
 
@@ -11,8 +12,9 @@ pub struct Which {
 
 impl Which {
     pub async fn call(self) -> Result<()> {
+        let store = LocalVersionStore::from_env()?;
         let version = match self.version {
-            Some(ref v) => fs::resolve_local_version(v)?,
+            Some(ref v) => store.resolve_cli(v)?,
             None => {
                 let current = fs::get_current_version();
                 if current == "system" {
@@ -22,7 +24,7 @@ impl Which {
             }
         };
 
-        let php_path = fs::get_version_bin_dir(&version)?.join("php");
+        let php_path = store.php_bin(&version);
         if !php_path.exists() {
             anyhow::bail!("PHP {} has no cli package installed", version);
         }

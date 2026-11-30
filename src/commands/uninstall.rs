@@ -1,4 +1,5 @@
 use crate::fs;
+use crate::versions::LocalVersionStore;
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
@@ -17,10 +18,11 @@ pub struct Uninstall {
 
 impl Uninstall {
     pub async fn call(self) -> Result<()> {
+        let store = LocalVersionStore::from_env()?;
         let version = match self.version {
-            Some(ref v) => fs::resolve_local_version(v)?,
+            Some(ref v) => store.resolve_any(v)?,
             None => {
-                let items = fs::get_aliased_versions()?;
+                let items = store.aliased_items()?;
                 if items.is_empty() {
                     println!("{} No PHP versions are currently installed.", "💡".yellow());
                     return Ok(());
@@ -43,7 +45,7 @@ impl Uninstall {
             }
         };
 
-        let dest = fs::get_versions_dir()?.join(&version);
+        let dest = store.versions_dir().join(&version);
         if !dest.exists() {
             anyhow::bail!("PHP {} is not installed locally.", version);
         }
