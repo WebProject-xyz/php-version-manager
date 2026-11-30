@@ -1,10 +1,12 @@
 use crate::constants::MULTISHELL_PATH_VAR;
-use crate::{fs, network};
+use crate::fs;
+use crate::network::{HttpTransport, RemoteArtifactStore, RemoteVersionIndex};
 use anyhow::Result;
 use clap::Parser;
 use colored::Colorize;
 use dialoguer::{Select, theme::ColorfulTheme};
 use std::io::IsTerminal;
+use std::path::Path;
 
 /// Install a specific PHP version
 #[derive(Parser, Debug)]
@@ -21,6 +23,12 @@ pub struct Install {
     pub yes: bool,
 }
 
+struct InstallOpts<'a> {
+    prompt_activation: bool,
+    packages: &'a [String],
+    assume_yes: bool,
+}
+
 /// `prompt_activation` controls the trailing "Do you want to use PHP X now?" prompt and the
 /// resulting env-file write. Callers like `pvm use` set it to `false` because they will fall
 /// through to their own activation path with the returned resolved version.
@@ -31,28 +39,51 @@ pub async fn execute_install_with(
     packages: &[String],
     assume_yes: bool,
 ) -> Result<Option<String>> {
+    let store = RemoteArtifactStore::production()?;
     let versions_dir = fs::get_versions_dir()?;
-    std::fs::create_dir_all(&versions_dir)?;
+    let opts = InstallOpts {
+        prompt_activation,
+        packages,
+        assume_yes,
+    };
+    execute_install_with_store(&store, None, &versions_dir, version, opts).await
+}
+
+async fn execute_install_with_store<T: HttpTransport>(
+    store: &RemoteArtifactStore<T>,
+    preloaded_index: Option<&RemoteVersionIndex>,
+    versions_dir: &Path,
+    version: &str,
+    opts: InstallOpts<'_>,
+) -> Result<Option<String>> {
+    let InstallOpts {
+        prompt_activation,
+        packages,
+        assume_yes,
+    } = opts;
+    std::fs::create_dir_all(versions_dir)?;
 
     println!(
         "{} Resolving latest patch for PHP {}...",
         "↻".blue(),
         version
     );
-    let resolved_version = network::resolve_version(version).await?;
-
-    let available_versions = network::get_available_versions().await?;
-    let available_packages = available_versions
-        .iter()
-        .find(|(v, _)| v == &resolved_version)
-        .map(|(_, pkgs)| pkgs.clone())
-        .unwrap_or_default();
+    let owned_index;
+    let index = match preloaded_index {
+        Some(idx) => idx,
+        None => {
+            owned_index = store.get_index().await?;
+            &owned_index
+        }
+    };
+    let resolved_version = index.resolve(version)?;
+    let available_packages = index.packages_for(&resolved_version).unwrap_or(&[]);
 
     if available_packages.is_empty() {
         anyhow::bail!("No packages found for PHP {}", resolved_version);
     }
 
-    let already_installed = fs::get_installed_packages(&resolved_version);
+    let already_installed = fs::get_installed_packages_in(versions_dir, &resolved_version);
     if !already_installed.is_empty() {
         println!(
             "{} PHP {} is already installed [{}]",
@@ -72,7 +103,7 @@ pub async fn execute_install_with(
 
     let selected_packages = select_packages(
         &resolved_version,
-        &available_packages,
+        available_packages,
         packages,
         &already_installed,
         assume_yes,
@@ -93,14 +124,17 @@ pub async fn execute_install_with(
             resolved_version,
             package
         );
-        if let Err(e) = network::download_and_extract(&resolved_version, package, &dest).await {
+        if let Err(e) = store
+            .download_and_extract(&resolved_version, package, &dest)
+            .await
+        {
             // Only wipe the dest if it didn't exist before this install attempt;
             // a pre-existing install must not be destroyed by a follow-up failure.
             if !dest_existed {
                 std::fs::remove_dir_all(&dest).ok();
             }
             anyhow::bail!(
-                "Failed to install PHP {} (package {}): {}",
+                "Failed to install PHP {} (package {}): {:#}",
                 resolved_version,
                 package,
                 e
@@ -251,8 +285,9 @@ async fn pick_and_install(packages: &[String], assume_yes: bool) -> Result<()> {
         anyhow::bail!("No version given. Usage: pvm install <version>");
     }
 
-    let versions_info = network::get_available_versions().await?;
-    if versions_info.is_empty() {
+    let store = RemoteArtifactStore::production()?;
+    let index = store.get_index().await?;
+    if index.is_empty() {
         println!("{} No remote versions found.", "💡".yellow());
         return Ok(());
     }
@@ -266,7 +301,7 @@ async fn pick_and_install(packages: &[String], assume_yes: bool) -> Result<()> {
     let mut minors = std::collections::BTreeMap::new();
     let mut highest_overall = None;
 
-    for (v, _) in &versions_info {
+    for (v, _) in index.entries() {
         highest_overall = Some(v.clone());
         if let Some(minor) = fs::minor_of(v) {
             minors.insert(minor, v.clone()); // BTreeMap iterates ascending, keeps latest
@@ -293,7 +328,7 @@ async fn pick_and_install(packages: &[String], assume_yes: bool) -> Result<()> {
     target_versions.push("".to_string()); // Unselectable divider
 
     // Build the rest of the flat list
-    for (v, pkgs) in versions_info.iter().rev() {
+    for (v, pkgs) in index.entries().iter().rev() {
         let pkgs_str = pkgs.join(", ");
         if installed.contains(v) {
             display_items.push(format!(
@@ -334,7 +369,13 @@ async fn pick_and_install(packages: &[String], assume_yes: bool) -> Result<()> {
     // Explicit --packages must not be swallowed by the short-circuit: it is
     // the way to add packages to an already-installed version.
     if !installed.contains(selected) || !packages.is_empty() {
-        execute_install_with(selected, true, packages, assume_yes).await?;
+        let versions_dir = fs::get_versions_dir()?;
+        let opts = InstallOpts {
+            prompt_activation: true,
+            packages,
+            assume_yes,
+        };
+        execute_install_with_store(&store, Some(&index), &versions_dir, selected, opts).await?;
     } else {
         println!(
             "{} PHP {} is already installed.",
@@ -354,5 +395,141 @@ impl Install {
                 .map(|_| ()),
             None => pick_and_install(&self.packages, self.yes).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::test_support::{MockTransport, build_tar_gz, index_json, test_store};
+
+    #[tokio::test]
+    async fn execute_install_with_store_fetches_remote_index_once() {
+        let pvm_dir = tempfile::tempdir().unwrap();
+        let versions_dir = pvm_dir.path().join("versions");
+        let archive = build_tar_gz(&[("php", b"#!/bin/sh\necho php-8.4.27\n", 0o644)]);
+
+        let transport = MockTransport::new()
+            .with_text(
+                "https://primary.test/bulk/?format=json",
+                index_json(&[
+                    ("php-8.4.26-cli-linux-x86_64.tar.gz", false),
+                    ("php-8.4.27-cli-linux-x86_64.tar.gz", false),
+                    ("php-8.4.27-fpm-linux-x86_64.tar.gz", false),
+                ]),
+            )
+            .with_text("https://legacy.test/bulk/?format=json", "[]".to_string())
+            .with_download(
+                "https://primary.test/bulk/php-8.4.27-cli-linux-x86_64.tar.gz",
+                archive,
+            );
+
+        let store = test_store(pvm_dir.path(), transport);
+        let packages = ["cli".to_string()];
+        let opts = InstallOpts {
+            prompt_activation: false,
+            packages: &packages,
+            assume_yes: true,
+        };
+
+        let installed = execute_install_with_store(&store, None, &versions_dir, "8.4", opts)
+            .await
+            .unwrap();
+
+        assert_eq!(installed.as_deref(), Some("8.4.27"));
+        // Exactly one index acquisition (even if cache would satisfy a second call)
+        // and one HTTP fetch round (1 primary + 1 legacy).
+        assert_eq!(store.index_acquisitions(), 1);
+        assert_eq!(store.transport().text_urls().len(), 2);
+        assert_eq!(
+            store.transport().download_urls(),
+            vec!["https://primary.test/bulk/php-8.4.27-cli-linux-x86_64.tar.gz".to_string()]
+        );
+
+        let php_bin = versions_dir.join("8.4.27").join("bin").join("php");
+        assert!(php_bin.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&php_bin).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_install_with_preloaded_index_does_not_reread_or_refetch() {
+        let pvm_dir = tempfile::tempdir().unwrap();
+        let versions_dir = pvm_dir.path().join("versions");
+        let archive = build_tar_gz(&[("php", b"#!/bin/sh\necho php-8.4.27\n", 0o644)]);
+
+        let transport = MockTransport::new()
+            .with_text(
+                "https://primary.test/bulk/?format=json",
+                index_json(&[("php-8.4.27-cli-linux-x86_64.tar.gz", false)]),
+            )
+            .with_text("https://legacy.test/bulk/?format=json", "[]".to_string())
+            .with_download(
+                "https://primary.test/bulk/php-8.4.27-cli-linux-x86_64.tar.gz",
+                archive,
+            );
+
+        let store = test_store(pvm_dir.path(), transport);
+
+        // Simulates pick_and_install loading the index once up front.
+        let index = store.get_index().await.unwrap();
+        assert_eq!(store.transport().text_urls().len(), 2);
+
+        // Even if the on-disk cache is cleared afterwards, passing the preloaded index
+        // must not trigger any second index read or network fetch.
+        store.clear_cache().unwrap();
+
+        let packages = ["cli".to_string()];
+        let opts = InstallOpts {
+            prompt_activation: false,
+            packages: &packages,
+            assume_yes: true,
+        };
+
+        let installed =
+            execute_install_with_store(&store, Some(&index), &versions_dir, "8.4.27", opts)
+                .await
+                .unwrap();
+
+        assert_eq!(installed.as_deref(), Some("8.4.27"));
+        assert_eq!(store.index_acquisitions(), 1);
+        assert_eq!(store.transport().text_urls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_install_with_store_preserves_download_failure_cause() {
+        let pvm_dir = tempfile::tempdir().unwrap();
+        let versions_dir = pvm_dir.path().join("versions");
+
+        let transport = MockTransport::new()
+            .with_text(
+                "https://primary.test/bulk/?format=json",
+                index_json(&[("php-8.4.27-cli-linux-x86_64.tar.gz", false)]),
+            )
+            .with_text("https://legacy.test/bulk/?format=json", "[]".to_string())
+            .with_download_error(
+                "https://primary.test/bulk/php-8.4.27-cli-linux-x86_64.tar.gz",
+                "Failed to write archive chunk: disk full",
+            );
+
+        let store = test_store(pvm_dir.path(), transport);
+        let packages = ["cli".to_string()];
+        let opts = InstallOpts {
+            prompt_activation: false,
+            packages: &packages,
+            assume_yes: true,
+        };
+
+        let err = execute_install_with_store(&store, None, &versions_dir, "8.4.27", opts)
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("Failed to install PHP 8.4.27 (package cli)"));
+        assert!(rendered.contains("Failed to write archive chunk: disk full"));
+        assert!(!versions_dir.join("8.4.27").exists());
     }
 }

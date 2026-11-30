@@ -7,9 +7,6 @@ pub const MULTISHELL_PATH_VAR: &str = "PVM_MULTISHELL_PATH";
 /// The name of the file used to store the environment variables to be updated in the shell.
 pub const ENV_UPDATE_FILE: &str = ".env_update";
 
-/// The name of the file used to store the remote versions cache.
-pub const REMOTE_CACHE_FILE: &str = "remote_cache.json";
-
 /// The name of the file used as a guard for the update check.
 pub const UPDATE_CHECK_GUARD_FILE: &str = ".update_check_guard";
 

@@ -1,5 +1,5 @@
-use crate::fs;
-use anyhow::{Context, Result};
+use crate::network;
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 
@@ -25,35 +25,7 @@ impl Cache {
 }
 
 fn clear() -> Result<()> {
-    let pvm_dir = fs::get_pvm_dir()?;
-    let mut removed: usize = 0;
-
-    match std::fs::read_dir(&pvm_dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if name.starts_with("remote_cache")
-                    && name.ends_with(".json")
-                    && entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
-                {
-                    std::fs::remove_file(entry.path())
-                        .with_context(|| format!("Failed to remove cache file '{}'", name))?;
-                    removed += 1;
-                }
-            }
-        }
-        // No PVM dir yet means there is nothing cached — that is fine.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).context(format!(
-                "Failed to read PVM directory '{}'",
-                pvm_dir.display()
-            ));
-        }
-    }
+    let removed = network::clear_cache()?;
 
     println!(
         "{} Removed {} cached remote version index file{}",
