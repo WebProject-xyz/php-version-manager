@@ -40,7 +40,7 @@ pub(crate) enum DownloadResponse {
 
 /// HTTP transport seam for remote PHP index queries and package archive downloads.
 pub(crate) trait HttpTransport {
-    async fn get_text(&self, url: &str) -> Result<String>;
+    async fn get_bytes(&self, url: &str) -> Result<Vec<u8>>;
     async fn download_to_tempfile(&self, url: &str, package: &str) -> Result<DownloadResponse>;
 }
 
@@ -71,7 +71,7 @@ impl ReqwestTransport {
 }
 
 impl HttpTransport for ReqwestTransport {
-    async fn get_text(&self, url: &str) -> Result<String> {
+    async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let client = self.client()?;
         client
             .get(url)
@@ -80,9 +80,10 @@ impl HttpTransport for ReqwestTransport {
             .context("Failed to fetch version list from remote")?
             .error_for_status()
             .context("Remote server returned an error when fetching version list")?
-            .text()
+            .bytes()
             .await
             .context("Failed to read remote version response body")
+            .map(|b| b.to_vec())
     }
 
     async fn download_to_tempfile(&self, url: &str, package: &str) -> Result<DownloadResponse> {
@@ -148,6 +149,8 @@ pub(crate) struct RemoteArtifactStore<T: HttpTransport> {
     legacy_base_url: String,
     cache_ttl: Duration,
     transport: T,
+    #[cfg(test)]
+    index_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 impl RemoteArtifactStore<ReqwestTransport> {
@@ -179,6 +182,8 @@ impl<T: HttpTransport> RemoteArtifactStore<T> {
             legacy_base_url,
             cache_ttl,
             transport,
+            #[cfg(test)]
+            index_acquisitions: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -236,12 +241,16 @@ impl<T: HttpTransport> RemoteArtifactStore<T> {
 
     async fn fetch_remote_index(&self, base_url: &str) -> Result<Vec<RemoteFile>> {
         let json_url = format!("{}?format=json", base_url);
-        let body = self.transport.get_text(&json_url).await?;
-        serde_json::from_str::<Vec<RemoteFile>>(&body)
+        let body = self.transport.get_bytes(&json_url).await?;
+        serde_json::from_slice::<Vec<RemoteFile>>(&body)
             .context("Failed to parse remote version JSON")
     }
 
     pub(crate) async fn get_index(&self) -> Result<RemoteVersionIndex> {
+        #[cfg(test)]
+        self.index_acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
         if let Some(cached) = self.read_cached_index() {
             return Ok(cached);
         }
@@ -298,10 +307,7 @@ impl<T: HttpTransport> RemoteArtifactStore<T> {
                 .download_to_tempfile(&url, package)
                 .await
                 .with_context(|| {
-                    format!(
-                        "Server returned an error for PHP {} ({})",
-                        resolved_version, package
-                    )
+                    format!("Failed to download PHP {} ({})", resolved_version, package)
                 })? {
                 DownloadResponse::Found(file) => {
                     downloaded = Some(file);
@@ -330,6 +336,12 @@ impl<T: HttpTransport> RemoteArtifactStore<T> {
     #[cfg(test)]
     pub(crate) fn transport(&self) -> &T {
         &self.transport
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index_acquisitions(&self) -> usize {
+        self.index_acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -952,11 +964,30 @@ mod tests {
             .download_and_extract("8.5.12", "cli", &dest)
             .await
             .unwrap_err();
+        let rendered = format!("{:#}", err);
+        assert!(rendered.contains("Failed to download PHP 8.5.12 (cli)"));
+        assert!(rendered.contains("HTTP 500 Internal Server Error"));
+        assert_eq!(store.transport.download_urls(), vec![primary_url]);
+    }
+
+    #[tokio::test]
+    async fn get_index_rejects_invalid_utf8_response_bytes() {
+        let pvm_dir = tempfile::tempdir().unwrap();
+        let invalid_utf8 = b"[{\"name\":\"php-8.5.12-\xff-linux-x86_64.tar.gz\",\"is_dir\":false}]";
+        let transport = test_support::MockTransport::new()
+            .with_bytes(
+                "https://primary.test/bulk/?format=json",
+                invalid_utf8.to_vec(),
+            )
+            .with_text("https://legacy.test/bulk/?format=json", "[]".to_string());
+
+        let store = test_support::test_store(pvm_dir.path(), transport);
+
+        let err = store.get_index().await.unwrap_err();
         assert!(
             err.to_string()
-                .contains("Server returned an error for PHP 8.5.12 (cli)")
+                .contains("Failed to parse remote version JSON")
         );
-        assert_eq!(store.transport.download_urls(), vec![primary_url]);
     }
 
     #[tokio::test]
@@ -1014,8 +1045,10 @@ pub(crate) mod test_support {
         Error(String),
     }
 
+    type BytesResponseQueue = VecDeque<Result<Vec<u8>, String>>;
+
     pub(crate) struct MockTransport {
-        text_responses: Mutex<HashMap<String, VecDeque<Result<String, String>>>>,
+        text_responses: Mutex<HashMap<String, BytesResponseQueue>>,
         download_responses: Mutex<HashMap<String, MockDownload>>,
         recorded_text_urls: Mutex<Vec<String>>,
         recorded_download_urls: Mutex<Vec<String>>,
@@ -1035,6 +1068,14 @@ pub(crate) mod test_support {
             self.with_text_sequence(url, vec![Ok(body)])
         }
 
+        pub(crate) fn with_bytes(self, url: impl Into<String>, body: Vec<u8>) -> Self {
+            self.text_responses
+                .lock()
+                .unwrap()
+                .insert(url.into(), VecDeque::from(vec![Ok(body)]));
+            self
+        }
+
         pub(crate) fn with_text_error(
             self,
             url: impl Into<String>,
@@ -1048,10 +1089,14 @@ pub(crate) mod test_support {
             url: impl Into<String>,
             responses: Vec<Result<String, String>>,
         ) -> Self {
+            let byte_responses = responses
+                .into_iter()
+                .map(|r| r.map(String::into_bytes))
+                .collect();
             self.text_responses
                 .lock()
                 .unwrap()
-                .insert(url.into(), VecDeque::from(responses));
+                .insert(url.into(), byte_responses);
             self
         }
 
@@ -1093,7 +1138,7 @@ pub(crate) mod test_support {
     }
 
     impl HttpTransport for MockTransport {
-        async fn get_text(&self, url: &str) -> Result<String> {
+        async fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
             self.recorded_text_urls
                 .lock()
                 .unwrap()

@@ -134,7 +134,7 @@ async fn execute_install_with_store<T: HttpTransport>(
                 std::fs::remove_dir_all(&dest).ok();
             }
             anyhow::bail!(
-                "Failed to install PHP {} (package {}): {}",
+                "Failed to install PHP {} (package {}): {:#}",
                 resolved_version,
                 package,
                 e
@@ -437,7 +437,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(installed.as_deref(), Some("8.4.27"));
-        // One index fetch = 1 primary + 1 legacy request; never re-fetched for resolution or packages.
+        // Exactly one index acquisition (even if cache would satisfy a second call)
+        // and one HTTP fetch round (1 primary + 1 legacy).
+        assert_eq!(store.index_acquisitions(), 1);
         assert_eq!(store.transport().text_urls().len(), 2);
         assert_eq!(
             store.transport().download_urls(),
@@ -494,6 +496,40 @@ mod tests {
                 .unwrap();
 
         assert_eq!(installed.as_deref(), Some("8.4.27"));
+        assert_eq!(store.index_acquisitions(), 1);
         assert_eq!(store.transport().text_urls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_install_with_store_preserves_download_failure_cause() {
+        let pvm_dir = tempfile::tempdir().unwrap();
+        let versions_dir = pvm_dir.path().join("versions");
+
+        let transport = MockTransport::new()
+            .with_text(
+                "https://primary.test/bulk/?format=json",
+                index_json(&[("php-8.4.27-cli-linux-x86_64.tar.gz", false)]),
+            )
+            .with_text("https://legacy.test/bulk/?format=json", "[]".to_string())
+            .with_download_error(
+                "https://primary.test/bulk/php-8.4.27-cli-linux-x86_64.tar.gz",
+                "Failed to write archive chunk: disk full",
+            );
+
+        let store = test_store(pvm_dir.path(), transport);
+        let packages = ["cli".to_string()];
+        let opts = InstallOpts {
+            prompt_activation: false,
+            packages: &packages,
+            assume_yes: true,
+        };
+
+        let err = execute_install_with_store(&store, None, &versions_dir, "8.4.27", opts)
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("Failed to install PHP 8.4.27 (package cli)"));
+        assert!(rendered.contains("Failed to write archive chunk: disk full"));
+        assert!(!versions_dir.join("8.4.27").exists());
     }
 }
